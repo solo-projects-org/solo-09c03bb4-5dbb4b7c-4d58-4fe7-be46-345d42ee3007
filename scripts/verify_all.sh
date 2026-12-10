@@ -13,7 +13,16 @@ python3 tests/verify_anchor.py
 echo "== HTTP lifecycle / invariance / concurrency =="
 python3 tests/verify_lifecycle.py
 
+echo "== preference-pair builder: HTTP anchor =="
+python3 tests/verify_pref_anchor.py
+
+echo "== preference-pair builder: lifecycle / invariance / DPC2 =="
+python3 tests/verify_pref_lifecycle.py
+
 echo "== scale smoke (quick) =="
 python3 tests/verify_scale.py --quick
+
+echo "== preference-pair builder: scale smoke (quick) =="
+python3 tests/verify_pref_scale.py --quick
 
 echo "ALL FAST VERIFICATIONS PASSED"

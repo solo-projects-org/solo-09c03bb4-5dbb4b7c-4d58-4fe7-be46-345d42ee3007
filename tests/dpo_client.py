@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -153,6 +154,33 @@ class DPOClient:
 
     def rss(self) -> dict:
         return self.request("GET", "/debug/rss")
+
+    # -- preference-pair builder --------------------------------------------
+
+    def create_pref_task(self, body: dict) -> dict:
+        return self.request("POST", "/api/v1/preference-tasks", body, expected=201)
+
+    def list_pref_tasks(self) -> dict:
+        return self.request("GET", "/api/v1/preference-tasks")
+
+    def get_pref_task(self, tid: str, prompt_id=None) -> dict:
+        path = f"/api/v1/preference-tasks/{tid}"
+        if prompt_id is not None:
+            path += "?prompt_id=" + urllib.parse.quote(str(prompt_id))
+        return self.request("GET", path)
+
+    def send_pref_items(self, tid: str, items: list) -> dict:
+        return self.request("POST", f"/api/v1/preference-tasks/{tid}/batches",
+                            {"items": items})
+
+    def send_pref_binary(self, tid: str, raw: bytes) -> dict:
+        return self.request(
+            "POST", f"/api/v1/preference-tasks/{tid}/batches", raw=raw,
+            content_type="application/octet-stream",
+        )
+
+    def close_pref_task(self, tid: str) -> dict:
+        return self.request("POST", f"/api/v1/preference-tasks/{tid}/close")
 
 
 def spawn_server(port: int | None = None, *, extra_env: dict | None = None,

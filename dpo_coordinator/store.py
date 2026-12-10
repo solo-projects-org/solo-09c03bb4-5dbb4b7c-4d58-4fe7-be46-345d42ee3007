@@ -351,19 +351,97 @@ class BatchTx:
 
 
 # ---------------------------------------------------------------------------
+# Weight registry (reference-counted snapshots)
+# ---------------------------------------------------------------------------
+
+class WeightRegistry:
+    """Holds the live current/reference weights plus pinned snapshots.
+
+    Preference-pair tasks pin the weight versions that were live at task
+    creation.  Training steps, ``sync-reference`` and weight PUTs replace the
+    live arrays without touching pinned snapshots, so in-flight tasks are
+    never blocked by training and always score against their locked weights.
+    Closing a task releases its pins; when a version loses its last pin the
+    array becomes garbage.
+    """
+
+    def __init__(self) -> None:
+        self._cur: np.ndarray | None = None
+        self._ref: np.ndarray | None = None
+        # version id -> [array, reference count]; the array is dropped only
+        # when the last pin is released.
+        self._pins: dict[int, list] = {}
+
+    @property
+    def cur(self) -> np.ndarray | None:
+        return self._cur
+
+    @property
+    def ref(self) -> np.ndarray | None:
+        return self._ref
+
+    def initialized(self) -> bool:
+        return self._cur is not None and self._ref is not None
+
+    def replace(self, cur: np.ndarray | None, ref: np.ndarray | None) -> None:
+        self._cur = cur
+        self._ref = ref
+
+    def pin_live(self) -> tuple[int, int]:
+        """Pin the current live versions; returns ``(cur_version, ref_version)``."""
+        return self._pin(self._cur), self._pin(self._ref)
+
+    def _pin(self, w: np.ndarray | None) -> int:
+        assert w is not None
+        vid = id(w)
+        entry = self._pins.get(vid)
+        if entry is None:
+            self._pins[vid] = [w, 1]
+        else:
+            entry[1] += 1
+        return vid
+
+    def get(self, version: int) -> np.ndarray:
+        return self._pins[version][0]
+
+    def release(self, *versions: int) -> None:
+        for vid in versions:
+            entry = self._pins.get(vid)
+            if entry is None:
+                continue
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del self._pins[vid]
+
+    def pin_count(self) -> int:
+        """Number of distinct pinned weight versions (arrays held)."""
+        return len(self._pins)
+
+
+# ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
 
 class Coordinator:
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.w_cur: np.ndarray | None = None
-        self.w_ref: np.ndarray | None = None
+        self.weights = WeightRegistry()
         self.phase: str = "idle"  # "idle" | "open"
         self.step: dict | None = None
         self.history: list[dict] = []
         self.total_batches = 0
         self.total_pairs_committed = 0
+        from .preference import PreferenceManager
+
+        self.preferences = PreferenceManager(self.weights)
+
+    @property
+    def w_cur(self) -> np.ndarray | None:
+        return self.weights.cur
+
+    @property
+    def w_ref(self) -> np.ndarray | None:
+        return self.weights.ref
 
     # -- weights ------------------------------------------------------------
 
@@ -406,8 +484,7 @@ class Coordinator:
                     new_cur = new_ref.copy()
             if new_cur is None or new_ref is None:
                 raise ValidationError("could not establish both current and reference weights")
-            self.w_cur = new_cur
-            self.w_ref = new_ref
+            self.weights.replace(new_cur, new_ref)
             return {"V": int(new_cur.shape[0]), "D": int(new_cur.shape[1])}
 
     def sync_reference(self) -> dict:
@@ -415,7 +492,9 @@ class Coordinator:
             self._require_idle("reference sync")
             if self.w_cur is None:
                 raise StateError("weights are not initialized", code="weights_not_initialized")
-            self.w_ref = self.w_cur.copy()
+            # Fresh array: any preference task pinning the old reference keeps
+            # its own snapshot; the live reference becomes a copy of current.
+            self.weights.replace(self.w_cur, self.w_cur.copy())
             return {"V": int(self.w_cur.shape[0]), "D": int(self.w_cur.shape[1]), "synced": True}
 
     def get_weights(self, which: str) -> dict:
@@ -625,7 +704,10 @@ class Coordinator:
             # Fresh array assignment: in-flight readers holding the old
             # weight reference keep using the step's frozen weights.
             w_new = self.w_cur - lr * grad_mean
-            self.w_cur = w_new
+            # Fresh array assignment: in-flight readers holding the old
+            # weight reference keep using the step's frozen weights, and
+            # preference tasks pinning the old version keep their snapshot.
+            self.weights.replace(w_new, self.w_ref)
             loss_mean = step["loss_sum"] / n
             grad_norm = float(np.linalg.norm(grad_mean))
             result = {
@@ -696,6 +778,10 @@ class Coordinator:
                 "last_activity": self.history[-1] if self.history else None,
                 "total_batches": self.total_batches,
                 "total_pairs_committed": self.total_pairs_committed,
+                "preference_tasks_open": sum(
+                    1 for t in self.preferences.tasks.values() if not t["closed"]
+                ),
+                "weight_pins": self.weights.pin_count(),
             }
 
     def reset(self) -> dict:
@@ -705,8 +791,36 @@ class Coordinator:
             self.history = []
             self.total_batches = 0
             self.total_pairs_committed = 0
+            # Close preference tasks too: their weight pins are released.
+            self.preferences.reset()
             # Weights are intentionally retained; clients re-PUT them if needed.
             return self.state()
+
+    # -- preference-pair tasks (do not block training) ----------------------
+
+    def create_pref_task(self, body: dict) -> dict:
+        with self.lock:
+            return self.preferences.create_task(body)
+
+    def ingest_pref_json(self, tid: str, body: dict) -> dict:
+        with self.lock:
+            return self.preferences.ingest_json(tid, body)
+
+    def ingest_pref_binary(self, tid: str, reader) -> dict:
+        with self.lock:
+            return self.preferences.ingest_binary_stream(tid, reader)
+
+    def list_pref_tasks(self) -> dict:
+        with self.lock:
+            return self.preferences.list_tasks()
+
+    def get_pref_task(self, tid: str, prompt_id: Any = None) -> dict:
+        with self.lock:
+            return self.preferences.get_task(tid, prompt_id)
+
+    def close_pref_task(self, tid: str) -> dict:
+        with self.lock:
+            return self.preferences.close_task(tid)
 
     # -- helpers ------------------------------------------------------------
 

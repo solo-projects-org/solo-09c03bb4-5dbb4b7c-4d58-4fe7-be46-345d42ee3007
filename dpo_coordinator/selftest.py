@@ -281,12 +281,134 @@ def invariance_test() -> bool:
     return ok
 
 
+def preference_test() -> bool:
+    print("\n== preference-pair builder (anchor, pairing, rollback, pins) ==")
+    ok = True
+    coord = Coordinator()
+    coord.set_weights_payload({"weights": ANCHOR_W})
+
+    # anchor step 1, then lock the task on (W1, W0)
+    sid = coord.open_step({"pair_ids": [0], "beta": 1.0, "lr": 1.0})["step_id"]
+    coord.ingest_json_batch(sid, {"pairs": [ANCHOR_PAIR]})
+    coord.commit_step(sid)
+    w1 = coord.w_cur.copy()
+
+    task = coord.create_pref_task({"beta": 1.0, "threshold": 0.2,
+                                   "prompt_ids": [0], "candidate_ids": ["a", "b"]})
+    tid = task["task_id"]
+    ok &= _check("task open with two candidates and two pins",
+                 task["status"] == "open" and coord.weights.pin_count() == 2)
+
+    # training step 2 and reference sync are not blocked
+    sid2 = coord.open_step({"pair_ids": [0], "beta": 1.0, "lr": 1.0})["step_id"]
+    coord.ingest_json_batch(sid2, {"pairs": [ANCHOR_PAIR]})
+    comm2 = coord.commit_step(sid2)
+    ok &= _check("step2 trains with preference task open", abs(comm2["loss"] - 0.213825) <= 1e-5)
+    coord.sync_reference()
+    ok &= _check("pins survive reference sync", coord.weights.pin_count() == 2)
+
+    # continuations first (out of order), prefix last
+    b2 = {"prompt_id": 0, "candidate_id": "b", "kind": "continuation", "seq_index": 1,
+          "h": [[1.0, 2.0]], "token_ids": [0], "mask": [1]}
+    coord.ingest_pref_json(tid, {"items": [b2]})
+    coord.ingest_pref_json(tid, {"items": [
+        {"prompt_id": 0, "candidate_id": "a", "kind": "continuation", "seq_index": 0,
+         "h": [[1.0, 2.0]], "token_ids": [0], "mask": [1]},
+        {"prompt_id": 0, "candidate_id": "b", "kind": "continuation", "seq_index": 0,
+         "h": [[1.0, 2.0]], "token_ids": [0], "mask": [1]},
+    ]})
+    interim = coord.get_pref_task(tid)
+    ok &= _check("not complete before prefix arrives",
+                 interim["complete_prompt_count"] == 0)
+    # identical retransmit is counted once
+    dup = coord.ingest_pref_json(tid, {"items": [b2]})
+    ok &= _check("identical retransmit -> duplicate", dup["duplicates"] == 1
+                 and dup["accepted"] == 0, str(dup))
+    coord.ingest_pref_json(tid, {"items": [
+        {"prompt_id": 0, "kind": "prefix", "h": [[0.0, 2.0]],
+         "token_ids": [1], "mask": [1]}]})
+
+    detail = coord.get_pref_task(tid)
+    p0 = detail["prompts"][0]
+    sc = {c["candidate_id"]: c["score"] for c in p0["candidates"]}
+    ok &= _check("candidate a score ~ -0.716890", abs(sc["a"] - (-0.716890)) <= 1e-5, str(sc["a"]))
+    ok &= _check("candidate b score ~ -0.477927", abs(sc["b"] - (-0.477927)) <= 1e-5, str(sc["b"]))
+    ok &= _check("b wins / a loses above threshold",
+                 len(p0["selected_pairs"]) == 1
+                 and p0["selected_pairs"][0]["winner_candidate_id"] == "b"
+                 and p0["selected_pairs"][0]["loser_candidate_id"] == "a",
+                 str(p0["selected_pairs"]))
+
+    # locked snapshot is actually W1/W0 even though live weights moved on
+    from .math_core import reply_scores_both  # noqa: F401
+
+    locked_cur = coord.weights.get(coord.preferences.tasks[tid]["cur_version"])
+    ok &= _check("locked current snapshot equals post-step-1 W1",
+                 np.allclose(locked_cur, w1), str(locked_cur))
+
+    # conflict and illegal batches roll back
+    before = coord.preferences.tasks[tid]["accepted_chunks"]
+    try:
+        coord.ingest_pref_json(tid, {"items": [
+            {"prompt_id": 0, "candidate_id": "a", "kind": "continuation", "seq_index": 0,
+             "h": [[1.0, 2.1]], "token_ids": [0], "mask": [1]}]})
+        ok &= _check("conflict rejected", False)
+    except ConflictError:
+        ok &= _check("conflict rejected", True)
+    ok &= _check("state preserved after conflict",
+                 coord.preferences.tasks[tid]["accepted_chunks"] == before)
+    try:
+        coord.ingest_pref_json(tid, {"items": [
+            {"prompt_id": 0, "candidate_id": "a", "kind": "continuation", "seq_index": 9,
+             "h": [[1.0]], "token_ids": [0], "mask": [1]}]})
+        ok &= _check("illegal input rejected", False)
+    except ValidationError:
+        ok &= _check("illegal input rejected", True)
+    ok &= _check("state preserved after illegal input",
+                 coord.preferences.tasks[tid]["accepted_chunks"] == before)
+
+    # zero-mask invariance of candidate scores
+    t2 = coord.create_pref_task({"beta": 1.0, "threshold": 0.0,
+                                 "prompt_ids": [1], "candidate_ids": ["x", "y"]})["task_id"]
+    coord.ingest_pref_json(t2, {"items": [
+        {"prompt_id": 1, "kind": "prefix", "h": [[0.5, 1.0]], "token_ids": [0], "mask": [1]},
+        {"prompt_id": 1, "candidate_id": "x", "kind": "continuation", "seq_index": 0,
+         "h": [[0.2, 0.3]], "token_ids": [1], "mask": [1]},
+        {"prompt_id": 1, "candidate_id": "y", "kind": "continuation", "seq_index": 0,
+         "h": [[0.7, -0.2]], "token_ids": [0], "mask": [1]},
+    ]})
+    clean = {c["candidate_id"]: c["score"]
+             for c in coord.get_pref_task(t2)["prompts"][0]["candidates"]}
+    coord.close_pref_task(t2)
+    t3 = coord.create_pref_task({"beta": 1.0, "threshold": 0.0,
+                                 "prompt_ids": [1], "candidate_ids": ["x", "y"]})["task_id"]
+    coord.ingest_pref_json(t3, {"items": [
+        {"prompt_id": 1, "kind": "prefix",
+         "h": [[0.5, 1.0], [9.0, 9.0]], "token_ids": [0, 1], "mask": [1, 0]},
+        {"prompt_id": 1, "candidate_id": "x", "kind": "continuation", "seq_index": 0,
+         "h": [[0.2, 0.3], [8.0, 8.0]], "token_ids": [1, 0], "mask": [1, 0]},
+        {"prompt_id": 1, "candidate_id": "y", "kind": "continuation", "seq_index": 0,
+         "h": [[0.7, -0.2]], "token_ids": [0], "mask": [1]},
+    ]})
+    padded = {c["candidate_id"]: c["score"]
+              for c in coord.get_pref_task(t3)["prompts"][0]["candidates"]}
+    ok &= _check("zero-mask positions do not change candidate scores",
+                 all(abs(clean[k] - padded[k]) == 0.0 for k in clean),
+                 f"{clean} vs {padded}")
+
+    coord.close_pref_task(tid)
+    coord.close_pref_task(t3)
+    ok &= _check("closing all tasks releases every pin", coord.weights.pin_count() == 0)
+    return ok
+
+
 def main() -> int:
     results = [
         anchor_test(),
         gradient_check_test(),
         lifecycle_test(),
         invariance_test(),
+        preference_test(),
     ]
     print("\n" + ("ALL SELF-TESTS PASSED" if all(results) else "SOME SELF-TESTS FAILED"))
     return 0 if all(results) else 1

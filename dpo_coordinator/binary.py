@@ -158,3 +158,113 @@ def encode_batch(pairs: list[dict], dtype: str | np.dtype = np.float32) -> bytes
             out += np.ascontiguousarray(tokens, dtype="<i4").tobytes()
             out += np.ascontiguousarray(mask).tobytes()
     return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# DPC2: preference-pair builder streaming protocol
+# ---------------------------------------------------------------------------
+
+DPC2_MAGIC = b"DPC2"
+DPC2_VERSION = 1
+# Item flags.
+F_PREFIX = 1 << 0   # prefix chunk; otherwise a continuation chunk
+F_NOCAND = 1 << 1   # prompt-level shared prefix (no candidate id attached)
+
+
+class DPC2Error(BinaryError):
+    """Raised when a DPC2 payload is truncated or malformed."""
+
+
+def read_dpc2_header(reader: BinaryReader) -> tuple[np.dtype, int]:
+    magic = reader.read_exact(4)
+    if magic != DPC2_MAGIC:
+        raise DPC2Error("bad binary magic (expected DPC2)")
+    version = reader.u8()
+    if version != DPC2_VERSION:
+        raise DPC2Error(f"unsupported DPC2 version {version}")
+    code = reader.u8()
+    if code not in DTYPE_CODES:
+        raise DPC2Error(f"unknown dtype code {code}")
+    reader.u8()  # reserved
+    reader.u8()  # flags
+    num_items = reader.u32()
+    return np.dtype(DTYPE_CODES[code]), num_items
+
+
+def read_dpc2_items(reader: BinaryReader, dtype: np.dtype, num_items: int,
+                    v_size: int, d_size: int):
+    """Yield normalized preference-item dicts from a DPC2 stream.
+
+    Wire layout per item (little-endian)::
+
+        i64 prompt_id | i64 candidate_id (ignored when F_NOCAND)
+        | i64 seq_index (-1 for prefixes) | u8 flags | reply(T,D,h,tokens,mask)
+    """
+    from .math_core import reply_fingerprint
+
+    for n in range(num_items):
+        prompt_id = reader.i64()
+        candidate_id = reader.i64()
+        seq_index = reader.i64()
+        flags = reader.u8()
+        reply = read_reply(reader, dtype, v_size, d_size,
+                           f"item {n} prompt {prompt_id}")
+        is_prefix = bool(flags & F_PREFIX)
+        no_cand = bool(flags & F_NOCAND)
+        if not is_prefix and no_cand:
+            raise DPC2Error(f"item {n}: continuation chunk requires a candidate id")
+        if is_prefix and not no_cand and seq_index not in (-1, 0):
+            raise DPC2Error(f"item {n}: prefix seq_index must be -1")
+        n_valid = int(np.count_nonzero(reply.mask))
+        if n_valid == 0:
+            raise DPC2Error(f"item {n}: chunk must contain at least one valid position")
+        cid = None if no_cand else candidate_id
+        yield {
+            "prompt_key": prompt_id,
+            "prompt_id": prompt_id,
+            "candidate_key": cid,
+            "candidate_id": cid,
+            "index": -1 if is_prefix else seq_index,
+            "is_prompt_prefix": is_prefix and no_cand,
+            "reply": reply,
+            "fingerprint": reply_fingerprint(reply),
+            "n_valid": n_valid,
+            "where": f"prompt {prompt_id} candidate {cid}",
+        }
+
+
+def encode_pref_items(items: list[dict], dtype: str | np.dtype = np.float32) -> bytes:
+    """Encode preference chunks for tests/clients.
+
+    Each item dict: ``{"prompt_id": int, "candidate_id": int|None,
+    "seq_index": int, "is_prefix": bool, "reply": Reply-like}``.
+    """
+    dt = np.dtype(dtype)
+    code = CODE_DTYPES[dt]
+    out = bytearray()
+    out += DPC2_MAGIC
+    out += struct.pack("<BBBB", DPC2_VERSION, code, 0, 0)
+    out += struct.pack("<I", len(items))
+    for it in items:
+        is_prefix = bool(it.get("is_prefix", False))
+        cid = it.get("candidate_id")
+        no_cand = cid is None
+        flags = (F_PREFIX if is_prefix else 0) | (F_NOCAND if no_cand else 0)
+        out += struct.pack("<q", int(it["prompt_id"]))
+        out += struct.pack("<q", 0 if no_cand else int(cid))
+        out += struct.pack("<q", -1 if is_prefix else int(it["seq_index"]))
+        out += struct.pack("<B", flags)
+        r = it["reply"]
+        if isinstance(r, Reply):
+            h, tokens, mask = r.h, r.tokens, r.mask
+        else:
+            h, tokens, mask = r
+        h = np.asarray(h, dtype=dt)
+        tokens = np.asarray(tokens, dtype=np.int64)
+        mask = np.asarray(mask, dtype=np.uint8)
+        t, d = h.shape
+        out += struct.pack("<ii", t, d)
+        out += np.ascontiguousarray(h).tobytes()
+        out += np.ascontiguousarray(tokens, dtype="<i4").tobytes()
+        out += np.ascontiguousarray(mask).tobytes()
+    return bytes(out)

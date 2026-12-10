@@ -16,10 +16,11 @@ import json
 import logging
 import os
 import resource
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .binary import BinaryError, BinaryReader
 from .store import (
@@ -61,8 +62,28 @@ MANIFEST = {
         {"method": "POST", "path": "/api/v1/steps/{step_id}/commit"},
         {"method": "POST", "path": "/api/v1/steps/{step_id}/abort"},
         {"method": "POST", "path": "/api/v1/evaluate", "body": {"beta": 1.0, "pairs": "[...]"}},
+        {"method": "POST", "path": "/api/v1/preference-tasks",
+         "body": {"beta": ">0", "threshold": ">=0", "prompt_ids": "[...]", "candidate_ids": "[>=2]"}},
+        {"method": "GET", "path": "/api/v1/preference-tasks"},
+        {"method": "GET", "path": "/api/v1/preference-tasks/{task_id}"},
+        {"method": "POST", "path": "/api/v1/preference-tasks/{task_id}/batches",
+         "note": "prefix/continuation chunks; JSON or DPC2 binary"},
+        {"method": "POST", "path": "/api/v1/preference-tasks/{task_id}/close"},
         {"method": "GET", "path": "/debug/rss"},
     ],
+    "preference_schema": {
+        "create": "beta>0, threshold>=0, prompt_ids + candidate_ids (>=2 each) or prompts[]",
+        "item": {
+            "prompt_id": "int or str",
+            "candidate_id": "int or str (omit for a prompt-level shared prefix)",
+            "kind": "prefix | continuation",
+            "seq_index": "0-based contiguous continuation index (-1/omit for prefix)",
+            "reply": "{h, token_ids, mask} (inline h/... or reply/content/... wrapper)",
+        },
+        "candidate_score": "beta*(S_cur(prefix+continuation)-S_ref(prefix+continuation))/total_valid_positions",
+        "pairing": "score desc, candidate id asc on ties; head-tail pairs kept when diff >= threshold",
+        "binary": "DPC2 v1 little-endian streaming codec; see dpo_coordinator/binary.py",
+    },
     "pair_schema": {
         "pair_id": "int or str",
         "chosen": {
@@ -97,6 +118,10 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:.4
 <tr><td>POST</td><td>/api/v1/steps/&lt;id&gt;/commit</td><td>缺对 409；全到齐则均摊梯度更新当前权重</td></tr>
 <tr><td>POST</td><td>/api/v1/steps/&lt;id&gt;/abort</td><td>中止并丢弃本步</td></tr>
 <tr><td>POST</td><td>/api/v1/evaluate</td><td>无状态评估任意偏好对</td></tr>
+<tr><td>POST</td><td>/api/v1/preference-tasks</td><td>建偏好造对任务：锁定当前/参考权重，{"beta":&gt;0,"threshold":&gt;=0,"prompt_ids":[...],"candidate_ids":[...]}</td></tr>
+<tr><td>POST</td><td>/api/v1/preference-tasks/&lt;id&gt;/batches</td><td>乱序送前缀/续写块（同内容重传单计，冲突整批拒收）</td></tr>
+<tr><td>GET</td><td>/api/v1/preference-tasks/&lt;id&gt;</td><td>查候选分与入选对（?prompt_id= 可过滤）</td></tr>
+<tr><td>POST</td><td>/api/v1/preference-tasks/&lt;id&gt;/close</td><td>关闭任务，释放无引用旧权重</td></tr>
 <tr><td>GET</td><td>/api/v1/state</td><td>全局状态</td></tr></table>
 <p>完整契约见 <code>README.md</code> 与 <code>GET /</code>（JSON 清单）。</p>
 <script>fetch('/health').then(r=>r.json()).then(j=>{document.getElementById('health').textContent='● '+j.status+' phase='+(j.phase||'?');}).catch(e=>{document.getElementById('health').textContent='● unreachable';});</script>
@@ -122,6 +147,8 @@ class DPOHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -248,6 +275,7 @@ class DPOHandler(BaseHTTPRequestHandler):
                     try:
                         info = coord.ingest_binary_stream(sid, reader)
                     except BinaryError as e:
+                        self.close_connection = True
                         raise ValidationError(str(e))
                     self._send_json(200, {"ok": True, **info})
                     return
@@ -279,6 +307,57 @@ class DPOHandler(BaseHTTPRequestHandler):
             self._send_json(200, coord.evaluate_pairs(body))
             return
 
+        # preference-pair construction --------------------------------------
+        if method == "POST" and path == "/api/v1/preference-tasks":
+            body = self._read_json_body()
+            self._send_json(201, coord.create_pref_task(body))
+            return
+        if method == "GET" and path == "/api/v1/preference-tasks":
+            self._send_json(200, coord.list_pref_tasks())
+            return
+
+        pref_parts = path.split("/")
+        # ['', 'api', 'v1', 'preference-tasks', '<tid>'(, 'batches'|'close')]
+        if (len(pref_parts) in (5, 6) and pref_parts[1] == "api"
+                and pref_parts[2] == "v1" and pref_parts[3] == "preference-tasks"):
+            tid = pref_parts[4]
+            action = pref_parts[5] if len(pref_parts) == 6 else ""
+            if method == "GET" and action == "":
+                qs = parse_qs(parsed.query)
+                prompt_id = qs.get("prompt_id", [None])[0]
+                if prompt_id is not None:
+                    try:
+                        prompt_id = int(prompt_id)
+                    except ValueError:
+                        pass
+                self._send_json(200, coord.get_pref_task(tid, prompt_id))
+                return
+            if method == "POST" and action in ("batches", "microbatches", "microbatch", "batch"):
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/octet-stream" in ctype or ctype.startswith("application/dpo"):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length <= 0:
+                        raise ValidationError("binary batch requires Content-Length > 0")
+                    reader = BinaryReader(self.rfile)
+                    from .binary import DPC2Error
+
+                    try:
+                        info = coord.ingest_pref_binary(tid, reader)
+                    except DPC2Error as e:
+                        # The stream is unusable: force the keep-alive
+                        # connection closed so the client gets the error
+                        # instead of desyncing the next request.
+                        self.close_connection = True
+                        raise ValidationError(str(e))
+                    self._send_json(200, {"ok": True, **info})
+                    return
+                body = self._read_json_body()
+                self._send_json(200, {"ok": True, **coord.ingest_pref_json(tid, body)})
+                return
+            if method == "POST" and action == "close":
+                self._send_json(200, coord.close_pref_task(tid))
+                return
+
         self._send_json(404, {"ok": False, "error": "not_found", "detail": f"no route for {method} {path}"})
 
     def do_GET(self) -> None:
@@ -300,6 +379,19 @@ class DPOHandler(BaseHTTPRequestHandler):
             try:
                 self._error(e)
             except (BrokenPipeError, ConnectionResetError):
+                pass
+        except socket.timeout:
+            # Truncated/stalled request body: close the keep-alive connection.
+            LOG.warning("socket read timeout on %s %s; closing connection",
+                        self.command, self.path)
+            self.close_connection = True
+            try:
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_input",
+                     "detail": "request body truncated or read timed out"},
+                )
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
                 pass
         except Exception as e:  # never crash the server on a bad request
             LOG.exception("unhandled error")
@@ -323,6 +415,19 @@ def _rss_kb() -> int:
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    # A client that declares a Content-Length but sends fewer bytes (or stalls
+    # mid-stream) would otherwise block a worker thread forever waiting on the
+    # keep-alive socket.  Streaming requests are chunked and short, so a
+    # generous read timeout only fires on broken/truncated clients.
+    read_timeout = float(os.environ.get("DPO_SOCKET_TIMEOUT", "120"))
+
+    def process_request(self, request, client_address):
+        try:
+            request.settimeout(self.read_timeout)
+        except OSError:
+            pass
+        super().process_request(request, client_address)
 
 
 def serve(host: str, ports: list[int], coord: Coordinator | None = None) -> None:

@@ -202,6 +202,26 @@ def pair_loss_and_grad(
     )
 
 
+def reply_fingerprint(reply: Reply) -> bytes:
+    """BLAKE2b content fingerprint of one canonicalised reply.
+
+    Arrays are canonicalised to float64/int64/uint8 so semantically identical
+    payloads (including float32-on-the-wire vs JSON float64) hash the same;
+    any real content difference changes the digest.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    hv = np.ascontiguousarray(np.asarray(reply.h, dtype=np.float64))
+    tv = np.ascontiguousarray(np.asarray(reply.tokens, dtype=np.int64))
+    mv = np.ascontiguousarray(np.asarray(reply.mask, dtype=np.uint8))
+    h.update(b"reply")
+    h.update(str(hv.shape).encode())
+    h.update(hv.tobytes())
+    h.update(str(tv.shape).encode())
+    h.update(tv.tobytes())
+    h.update(mv.tobytes())
+    return h.digest()
+
+
 def pair_fingerprint(chosen: Reply, rejected: Reply) -> bytes:
     """Deterministic content fingerprint used for retransmission dedup.
 
@@ -210,18 +230,50 @@ def pair_fingerprint(chosen: Reply, rejected: Reply) -> bytes:
     (including a changed token or mask) changes the digest.
     """
     h = hashlib.blake2b(digest_size=16)
-    for reply in (chosen, rejected):
-        hv = np.ascontiguousarray(np.asarray(reply.h, dtype=np.float64))
-        tv = np.ascontiguousarray(np.asarray(reply.tokens, dtype=np.int64))
-        mv = np.ascontiguousarray(np.asarray(reply.mask, dtype=np.uint8))
-        h.update(b"reply")
-        h.update(str(hv.shape).encode())
-        h.update(hv.tobytes())
-        h.update(str(tv.shape).encode())
-        h.update(tv.tobytes())
-        h.update(mv.tobytes())
+    h.update(reply_fingerprint(chosen))
+    h.update(reply_fingerprint(rejected))
     return h.digest()
 
 
 def gradients_close(a: np.ndarray, b: np.ndarray, rtol: float = 1e-9, atol: float = 1e-12) -> bool:
     return bool(np.allclose(a, b, rtol=rtol, atol=atol))
+
+
+def reply_scores_both(w_cur: np.ndarray, w_ref: np.ndarray, reply: Reply) -> tuple[float, float, int]:
+    """Forward-only scores of one reply against current and reference weights.
+
+    Returns ``(S_cur, S_ref, n_valid)`` where ``n_valid`` is the number of
+    mask==1 positions.  Only valid positions participate, so zero-mask
+    positions change neither the scores nor the denominator.  The two passes
+    share the same position chunking; no gradient is built, which keeps the
+    temporary buffers bounded by ``(chunk, V)`` and lets the preference-pair
+    builder stream continuation chunks without retaining hidden vectors.
+    """
+    w_cur = np.asarray(w_cur, dtype=np.float64)
+    w_ref = np.asarray(w_ref, dtype=np.float64)
+    wcc = np.asarray(w_cur, dtype=COMPUTE_DTYPE)
+    wrc = np.asarray(w_ref, dtype=COMPUTE_DTYPE)
+    tokens = np.asarray(reply.tokens, dtype=np.int64)
+    mask = np.asarray(reply.mask)
+    h_all = np.asarray(reply.h)
+
+    valid = _valid_index(mask)
+    if valid.size == 0:
+        return 0.0, 0.0, 0
+    total_cur = 0.0
+    total_ref = 0.0
+    for start in range(0, valid.size, _CHUNK):
+        idx = valid[start : start + _CHUNK]
+        hc = np.asarray(h_all[idx], dtype=COMPUTE_DTYPE)
+        tc = tokens[idx]
+        rows = np.arange(hc.shape[0])
+        for wc, sink in ((wcc, "cur"), (wrc, "ref")):
+            z = hc @ wc.T
+            zmax = z.max(axis=1, keepdims=True)
+            lse = zmax + np.log(np.exp(z - zmax).sum(axis=1, keepdims=True))
+            part = float((z[rows, tc] - lse[:, 0]).sum(dtype=np.float64))
+            if sink == "cur":
+                total_cur += part
+            else:
+                total_ref += part
+    return total_cur, total_ref, int(valid.size)
